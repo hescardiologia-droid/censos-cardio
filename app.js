@@ -89,6 +89,17 @@
   function horaDe(fh) { return String(fh || '').slice(11, 16); }
   function fechaHora(fh) { return fh ? fechaCorta(fh) + ' ' + horaDe(fh) : ''; }
   function telefono(t) { const d = String(t || '').replace(/\D/g, ''); return d.length === 8 ? d.slice(0, 4) + '-' + d.slice(4) : d; }
+  /** Une en un solo periodo los días seguidos con la misma área y el mismo motivo. */
+  function agruparCerrados(lista) {
+    const orden = lista.slice().sort(function (a, b) { return cmp(a.area, b.area) || cmp(a.motivo, b.motivo) || cmp(a.fecha, b.fecha); });
+    const grupos = [];
+    orden.forEach(function (c) {
+      const g = grupos[grupos.length - 1];
+      if (g && g.area === c.area && g.motivo === c.motivo && sumarDias(g.hasta, 1) === c.fecha) { g.hasta = c.fecha; g.dias++; }
+      else grupos.push({ fecha: c.fecha, hasta: c.fecha, area: c.area, motivo: c.motivo || '', dias: 1 });
+    });
+    return grupos.sort(function (a, b) { return cmp(a.fecha, b.fecha) || cmp(a.area, b.area); });
+  }
   function sumarDias(iso, n) {
     const p = iso.split('-');
     const d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + n));
@@ -1206,6 +1217,12 @@
 
     const aplicarRespuesta = function (r, mensaje) { S.cupos = r; S.areas = r.areas; pintar(); if (mensaje) tostada(mensaje); };
     const fecha = h('input', { type: 'date', id: 'ce-fecha', min: S.hoy });
+    const hasta = h('input', { type: 'date', id: 'ce-hasta', min: S.hoy });
+    // Al elegir "desde", "hasta" no puede quedar antes; si estaba vacío o antes, se iguala.
+    fecha.addEventListener('change', function () {
+      hasta.min = fecha.value || S.hoy;
+      if (fecha.value && (!hasta.value || hasta.value < fecha.value)) hasta.value = fecha.value;
+    });
     const area = selector([['TODAS', 'Todas las áreas']].concat(AREAS.map(function (a) { return [a.clave, a.nombre]; })), 'TODAS', { id: 'ce-area' });
     const motivo = h('input', { type: 'text', id: 'ce-motivo', maxlength: 80, placeholder: 'Ej. feriado, mantenimiento del equipo' });
 
@@ -1226,21 +1243,34 @@
           } }, 'Guardar cambios'),
           h('button', { class: 'btn', onclick: function () { S.cupos.borrador = null; pintar(); } }, 'Descartar')) : null),
       h('section', { class: 'panel' }, h('h3', null, 'Días cerrados en el calendario'),
-        h('p', { class: 'sub' }, 'Fechas en las que un formulario (o todos) no recibirá solicitudes, aunque sea un día hábil.'),
+        h('p', { class: 'sub' }, 'Fechas en las que un formulario (o todos) no recibirá solicitudes, aunque sea un día hábil. Para cerrar un solo día deje "Hasta" igual a "Desde"; para un periodo (vacaciones, mantenimiento del equipo) elija la última fecha en "Hasta".'),
         admin ? h('form', { class: 'fila-form', onsubmit: async function (ev) {
           ev.preventDefault();
-          if (!fecha.value) { tostada('Elija una fecha.', { error: true }); return; }
-          try { aplicarRespuesta(await api('cerrados.agregar', { fecha: fecha.value, area: area.value, motivo: motivo.value }), 'Día cerrado agregado.'); } catch (e) { tostada(e.message, { error: true }); }
+          if (!fecha.value) { tostada('Elija la fecha "desde".', { error: true }); return; }
+          const fin = hasta.value || fecha.value;
+          if (fin < fecha.value) { tostada('"Hasta" debe ser igual o posterior a "Desde".', { error: true }); return; }
+          const n = Math.round((Date.parse(fin) - Date.parse(fecha.value)) / 86400000) + 1;
+          const btn = ev.submitter || ev.target.querySelector('button[type=submit]');
+          try {
+            const r = await conBoton(btn, function () { return api('cerrados.agregar', { fecha: fecha.value, hasta: fin, area: area.value, motivo: motivo.value }); });
+            aplicarRespuesta(r, n > 1 ? 'Se cerraron ' + n + ' días.' : 'Día cerrado agregado.');
+          } catch (e) { tostada(e.message, { error: true }); }
         } },
-          h('div', { class: 'campo' }, h('label', { for: 'ce-fecha' }, 'Fecha'), fecha),
+          h('div', { class: 'campo' }, h('label', { for: 'ce-fecha' }, 'Desde'), fecha),
+          h('div', { class: 'campo' }, h('label', { for: 'ce-hasta' }, 'Hasta'), hasta),
           h('div', { class: 'campo' }, h('label', { for: 'ce-area' }, 'Área'), area),
           h('div', { class: 'campo', style: 'flex:2 1 220px' }, h('label', { for: 'ce-motivo' }, 'Motivo (opcional)'), motivo),
-          h('button', { class: 'btn oscuro', type: 'submit' }, 'Cerrar ese día')) : null,
-        S.cupos.cerrados.length ? h('ul', { class: 'lista-simple', style: 'margin-top:10px' }, S.cupos.cerrados.map(function (c) {
-          return h('li', null, h('span', { class: 'crece' }, h('b', null, fechaLarga(c.fecha)), ' — ' + (c.area === 'TODAS' ? 'Todas las áreas' : NOMBRE_AREA[c.area] || c.area) + (c.motivo ? ' · ' + c.motivo : '')),
-            admin ? h('button', { class: 'btn chico peligro', onclick: async function () {
-              try { aplicarRespuesta(await api('cerrados.eliminar', { fecha: c.fecha, area: c.area }), 'Día reabierto.'); } catch (e) { tostada(e.message, { error: true }); }
-            } }, 'Quitar') : null);
+          h('button', { class: 'btn oscuro', type: 'submit' }, 'Cerrar')) : null,
+        S.cupos.cerrados.length ? h('ul', { class: 'lista-simple', style: 'margin-top:10px' }, agruparCerrados(S.cupos.cerrados).map(function (c) {
+          const varios = c.hasta !== c.fecha;
+          return h('li', null, h('span', { class: 'crece' }, h('b', null, varios ? 'Del ' + fechaLarga(c.fecha) + ' al ' + fechaLarga(c.hasta) : fechaLarga(c.fecha)),
+            (varios ? ' (' + c.dias + ' días)' : '') + ' — ' + (c.area === 'TODAS' ? 'Todas las áreas' : NOMBRE_AREA[c.area] || c.area) + (c.motivo ? ' · ' + c.motivo : '')),
+            admin ? h('button', { class: 'btn chico peligro', onclick: async function (ev) {
+              try {
+                const r = await conBoton(ev.currentTarget, function () { return api('cerrados.eliminar', { fecha: c.fecha, hasta: c.hasta, area: c.area }); });
+                aplicarRespuesta(r, varios ? 'Se reabrieron ' + c.dias + ' días.' : 'Día reabierto.');
+              } catch (e) { tostada(e.message, { error: true }); }
+            } }, varios ? 'Quitar periodo' : 'Quitar') : null);
         })) : h('p', { style: 'color:#51606f;margin:10px 0 0' }, 'No hay días cerrados programados.')),
       h('section', { class: 'panel' }, h('h3', null, 'Cupos extra de hoy'),
         h('p', { class: 'sub' }, 'Un cupo extra permite recibir una solicitud más aunque el formulario esté cerrado o sin cupos. Se consume con el primer envío y vence al terminar el día.'),
